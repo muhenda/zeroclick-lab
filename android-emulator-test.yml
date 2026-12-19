@@ -1,0 +1,196 @@
+name: Android Emulator Test
+on: [workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install Emulator Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpulse0 libgl1 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 libasound2t64 libxcb-cursor0
+
+      - name: Create Helper - run_test.sh
+        run: |
+          cat > run_test.sh << 'EOS'
+          #!/bin/bash
+          set -u
+          set +e
+
+          OUT_DIR="${OUT_DIR:-$PWD}"
+          IMAGES_DIR="${IMAGES_DIR:-$OUT_DIR/images_in}"
+          TEST_FILE="${TEST_FILE:-$IMAGES_DIR/test_corrupt.mp4}"
+          DEVICE_DEST="/sdcard/Download/test_corrupt.mp4"
+
+          mkdir -p "$OUT_DIR"
+
+          echo "=== CVE-2026-59024 TEST START ==="
+          echo "Host workspace: $PWD"
+          echo "Output dir:     $OUT_DIR"
+          echo "Images dir:     $IMAGES_DIR"
+
+          adb wait-for-device
+          BOOT_TIMEOUT=120
+          ELAPSED=0
+          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            if [ "$ELAPSED" -ge "$BOOT_TIMEOUT" ]; then
+              echo "Timed out waiting for sys.boot_completed after ${BOOT_TIMEOUT}s"
+              break
+            fi
+            sleep 2
+            ELAPSED=$((ELAPSED + 2))
+          done
+
+          adb shell input keyevent 82 >/dev/null 2>&1 || true
+          adb logcat -c
+
+          PATCH_LEVEL="$(adb shell getprop ro.build.version.security_patch 2>/dev/null | tr -d '\r')"
+          ANDROID_VER="$(adb shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')"
+          echo "Patch Level:     ${PATCH_LEVEL:-unknown}"
+          echo "Android Version: ${ANDROID_VER:-unknown}"
+
+          echo "Files in repo:"
+          if [ -d "$IMAGES_DIR" ]; then
+            ls -lh "$IMAGES_DIR" 2>&1
+          else
+            echo "no images_in folder - baseline test"
+          fi
+
+          TESTED_FILE=0
+          if [ -f "$TEST_FILE" ]; then
+            TESTED_FILE=1
+            echo "Found test file, pushing to $DEVICE_DEST..."
+            adb shell mkdir -p /sdcard/Download 2>/dev/null || true
+            if adb push "$TEST_FILE" "$DEVICE_DEST"; then
+              adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$DEVICE_DEST" >/dev/null 2>&1 || true
+              adb shell cmd media_router scan >/dev/null 2>&1 || true
+              sleep 2
+
+              CONTENT_URI="$(adb shell content query --uri content://media/external/video/media --projection _id --where "_data='/storage/emulated/0/Download/test_corrupt.mp4'" 2>/dev/null | sed -n 's/.*_id=\([0-9]\+\).*/content:\/\/media\/external\/video\/media\/\1/p' | head -n 1 | tr -d '\r')"
+
+              if [ -n "$CONTENT_URI" ]; then
+                echo "Launching VIEW intent with $CONTENT_URI"
+                adb shell am start -a android.intent.action.VIEW -d "$CONTENT_URI" -t "video/mp4" 2>&1 || true
+              else
+                echo "MediaStore ID not indexed yet; falling back to external video collection URI"
+                adb shell am start -a android.intent.action.VIEW -d "content://media/external/video/media" -t "video/mp4" 2>&1 || true
+              fi
+              sleep 10
+            else
+              echo "adb push failed; continuing log capture"
+              sleep 3
+            fi
+          else
+            echo "push skipped - no file, baseline test"
+            sleep 5
+          fi
+
+          adb shell dumpsys media.player > "$OUT_DIR/media_dump.txt" 2>&1 || echo "dumpsys failed, continuing"
+          adb shell dumpsys media.extractor > "$OUT_DIR/extractor_dump.txt" 2>&1 || true
+          adb shell ls -la /data/tombstones > "$OUT_DIR/tombstones_list.txt" 2>&1 || true
+
+          echo "=== Capturing Logs ==="
+          adb logcat -d > "$OUT_DIR/logcat_full.txt"
+          grep -i -E "mediacodec|c2\.|omx|mpeg|extractor|decoder|avc|hevc|mp4|media\.player|FATAL|tombstone|crash|has died|SIGSEGV|signal 11|abort" \
+            "$OUT_DIR/logcat_full.txt" > "$OUT_DIR/logcat_filtered.txt" || echo "no matches" > "$OUT_DIR/logcat_filtered.txt"
+
+          {
+            echo "=== METADATA ==="
+            echo "Android Version: ${ANDROID_VER:-unknown}"
+            echo "Patch Level:     ${PATCH_LEVEL:-unknown}"
+            echo "Tested File:     $TESTED_FILE ($TEST_FILE)"
+            echo ""
+            echo "=== FILTERED DECODER LOG - REAL REPORT DATA ==="
+            cat "$OUT_DIR/logcat_filtered.txt"
+            echo ""
+            echo "=== TOMBSTONES ==="
+            cat "$OUT_DIR/tombstones_list.txt"
+            echo ""
+            echo "=== MEDIA PLAYER DUMPSYS ==="
+            cat "$OUT_DIR/media_dump.txt"
+            echo ""
+            echo "=== FULL LOG ==="
+            cat "$OUT_DIR/logcat_full.txt"
+          } > "$OUT_DIR/logcat.txt"
+
+          wc -l "$OUT_DIR/logcat_filtered.txt"
+          ls -lh "$OUT_DIR/logcat.txt" "$OUT_DIR/logcat_filtered.txt" "$OUT_DIR/media_dump.txt" 2>&1 || true
+
+          if [ "$TESTED_FILE" -eq 1 ]; then
+            if grep -q -i -E "FATAL|tombstone|has died|SIGSEGV|signal 11|Fatal signal 11" "$OUT_DIR/logcat_filtered.txt"; then
+              echo "CRASH_DETECTED" > "$OUT_DIR/crash_flag.txt"
+              echo "Result: CRASH DETECTED"
+            else
+              echo "PASS_NO_CRASH" > "$OUT_DIR/crash_flag.txt"
+              echo "Result: PASS - No crash"
+            fi
+          else
+            echo "BASELINE_PASS" > "$OUT_DIR/crash_flag.txt"
+            echo "Result: PASS - Baseline, no file tested"
+          fi
+
+          PATCH_CLEAN=$(echo "${PATCH_LEVEL:-unknown}" | tr -d '\r\n ' | head -c 20)
+          ANDROID_CLEAN=$(echo "${ANDROID_VER:-unknown}" | tr -d '\r\n ' | head -c 20)
+          FILTERED_COUNT=$(wc -l < "$OUT_DIR/logcat_filtered.txt" 2>/dev/null | tr -d ' ' || echo 0)
+          RESULT_VAL=$(cat "$OUT_DIR/crash_flag.txt" | tr -d '\r\n')
+          echo "{\"run\":\"$GITHUB_RUN_NUMBER\",\"result\":\"$RESULT_VAL\",\"patch\":\"$PATCH_CLEAN\",\"android\":\"$ANDROID_CLEAN\",\"filtered_lines\":\"$FILTERED_COUNT\",\"tested\":\"$TESTED_FILE\"}" > "$OUT_DIR/report.json"
+          cat "$OUT_DIR/report.json"
+          EOS
+          chmod +x run_test.sh
+
+      - name: Run Emulator + CVE-2026-59024 Video Decoder Test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
+          script: OUT_DIR="$PWD" IMAGES_DIR="$PWD/images_in" bash ./run_test.sh
+
+      - name: Upload Logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-logs
+          path: |
+            logcat.txt
+            logcat_filtered.txt
+            media_dump.txt
+            extractor_dump.txt
+            tombstones_list.txt
+            crash_flag.txt
+            report.json
+
+      # --- FIXED: Completes first, sends in background, never hangs ---
+      - name: Send Report To VPS Dashboard
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          echo "=== TEST COMPLETED - NOW SENDING TO VPS (max 30s) ==="
+          cat report.json || echo "{\"run\":\"${{ github.run_number }}\",\"result\":\"UNKNOWN\"}" > report.json
+          cat report.json
+          # Try JSON - max 8 sec, then give up, job still completes
+          timeout 8 curl --max-time 8 --connect-timeout 4 -s -X POST http://187.124.178.201:5000/api/report -H "Content-Type: application/json" --data @report.json || echo "VPS JSON timeout - dashboard will pull on next refresh"
+          # Try files - each max 5 sec, background, never block
+          for f in logcat.txt logcat_filtered.txt media_dump.txt extractor_dump.txt tombstones_list.txt crash_flag.txt report.json; do
+            touch $f
+            timeout 5 curl --max-time 5 --connect-timeout 3 -s -X POST -F "file=@$f" "http://187.124.178.201:5000/api/upload?name=$f" || echo "skip $f - VPS busy"
+          done
+          echo "DONE - Job will now show completed/success"
